@@ -93,6 +93,15 @@ class PRC_Sitemap {
 	const UPDATE_WINDOW_MAX = DAY_IN_SECONDS;
 
 	/**
+	 * Seconds the edge may cache a sitemap response. A crawler that requests a
+	 * sitemap again and again then reaches PHP once per interval, not once per
+	 * request. New posts reach a sitemap within this time.
+	 *
+	 * @var int
+	 */
+	const EDGE_CACHE_TTL = HOUR_IN_SECONDS;
+
+	/**
 	 * Whether the sitemap is indexed by year.
 	 *
 	 * @var bool
@@ -1306,6 +1315,34 @@ class PRC_Sitemap {
 	}
 
 	/**
+	 * Cache-Control value for a sitemap response, or an empty string for none.
+	 *
+	 * The news sitemap is never cached: Google News needs a new article in it
+	 * within minutes. Error responses go through wp_die(), which sends no-cache
+	 * headers, so they are not cached either.
+	 *
+	 * @param string $sitemap_type The sitemap-type query var.
+	 * @return string The header value, or an empty string.
+	 */
+	public static function edge_cache_control( $sitemap_type ) {
+		if ( 'news' === $sitemap_type ) {
+			return '';
+		}
+		/**
+		 * Filters the edge cache lifetime of a sitemap response, in seconds.
+		 * Return 0 to send no Cache-Control header.
+		 *
+		 * @param int    $ttl          Seconds.
+		 * @param string $sitemap_type The sitemap-type query var.
+		 */
+		$ttl = (int) apply_filters( 'prc_sitemap_edge_cache_ttl', self::EDGE_CACHE_TTL, $sitemap_type );
+		if ( $ttl <= 0 ) {
+			return '';
+		}
+		return 'public, max-age=' . $ttl;
+	}
+
+	/**
 	 * Trigger rendering of the actual sitemap
 	 *
 	 * @param string $template The template to load.
@@ -1318,6 +1355,11 @@ class PRC_Sitemap {
 			global $wp_query;
 			$wp_query->is_404 = false;
 			status_header( 200 );
+
+			$cache_control = self::edge_cache_control( $sitemap_type );
+			if ( '' !== $cache_control ) {
+				header( 'Cache-Control: ' . $cache_control );
+			}
 
 			$template = __DIR__ . "/templates/sitemap-{$sitemap_type}.php";
 			// Check if the template exists.
