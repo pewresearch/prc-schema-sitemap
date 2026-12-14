@@ -16,6 +16,7 @@ use PRC\Primitives\Concurrency\Lease;
 
 // Load cache utility class.
 require __DIR__ . '/includes/class-prc-sitemap-cache.php';
+require_once __DIR__ . '/includes/sitemap-date-request.php';
 
 if ( defined( 'WP_CLI' ) && true === WP_CLI ) {
 	require __DIR__ . '/includes/wp-cli.php';
@@ -1371,6 +1372,78 @@ class PRC_Sitemap {
 	}
 
 	/**
+	 * Whether a request asks /sitemap-posts.xml for a day that has no sitemap.
+	 *
+	 * The read is the one get_sitemap_post_id() makes for the template: a
+	 * published prc_sitemap post dated at midnight of the day. It is not
+	 * cached, so a day that gets its first sitemap is served at once. A
+	 * failed read is not "unlisted": the request goes on to the template.
+	 *
+	 * A site that is not public answers every sitemap request the same way,
+	 * so the check does not run there: a separate answer for unlisted days
+	 * would tell which days have a sitemap.
+	 *
+	 * @param string              $request_path Request path without query string.
+	 * @param array<string,mixed> $query_args   The query args ($_GET).
+	 * @return bool
+	 */
+	public static function is_unlisted_date_request( $request_path, $query_args ) {
+		global $wpdb;
+
+		if ( ! self::is_blog_public() ) {
+			return false;
+		}
+		if ( (string) wp_parse_url( home_url( '/sitemap-posts.xml' ), PHP_URL_PATH ) !== (string) $request_path ) {
+			return false;
+		}
+
+		$date = prc_sitemap_requested_date( $query_args, time() );
+		if ( null === $date ) {
+			return false;
+		}
+		if ( false === $date ) {
+			return true;
+		}
+
+		$wpdb->last_error = '';
+		$sitemap_id       = $wpdb->get_var( $wpdb->prepare( "SELECT ID FROM $wpdb->posts WHERE post_type = %s AND post_status = 'publish' AND post_date = %s LIMIT 1", self::SITEMAP_CPT, $date . ' 00:00:00' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Uncached so a day is served the moment its sitemap post is published.
+		if ( '' !== (string) $wpdb->last_error ) {
+			return false;
+		}
+
+		return null === $sitemap_id;
+	}
+
+	/**
+	 * Answer 404 for an unlisted /sitemap-posts.xml day before the theme, init, and the main query run.
+	 *
+	 * Crawlers request days that the index does not list, each one a new
+	 * URL, so the edge cache rarely holds them. The template would answer
+	 * the same 404 after a full boot.
+	 *
+	 * @hook plugins_loaded
+	 * @return void
+	 */
+	public static function reject_unlisted_date_request() {
+		if ( ( defined( 'WP_CLI' ) && WP_CLI ) || is_admin() || empty( $_SERVER['REQUEST_URI'] ) ) {
+			return;
+		}
+
+		$request_path = (string) wp_parse_url( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ), PHP_URL_PATH );
+		if ( ! self::is_unlisted_date_request( $request_path, $_GET ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only routing check.
+			return;
+		}
+
+		status_header( 404 );
+		header( 'Content-Type: text/plain; charset=utf-8' );
+		header( 'Cache-Control: public, max-age=300' );
+		header( 'X-Robots-Tag: noindex' );
+		header( 'X-PRC-Sitemap-Reject: unlisted-date' );
+		echo 'Not Found';
+		exit;
+	}
+
+	/**
 	 * Disable Main Query when rendering sitemaps
 	 *
 	 * @param array|null $posts array of post data or null.
@@ -1839,5 +1912,6 @@ class PRC_Sitemap {
 	}
 }
 
+add_action( 'plugins_loaded', array( 'PRC_Sitemap', 'reject_unlisted_date_request' ), 0 );
 add_action( 'after_setup_theme', array( 'PRC_Sitemap', 'setup' ) );
 register_deactivation_hook( __FILE__, array( 'PRC_Sitemap', 'unschedule_cron_hooks' ) );
